@@ -65,7 +65,7 @@ runs:
         curl -fsSL -o "$HOME/pnpm-bin/pnpm.${{ runner.os }}" \
           "https://github.com/pnpm/pnpm/releases/latest/download/$ASSET"
         if [ "${{ runner.os }}" = "Windows" ]; then
-          unzip -o "$HOME/pnpm-bin/pnpm.Windows" -d "$HOME/pnpm-bin"
+          (cd "$HOME/pnpm-bin" && 7z x -tzip -y pnpm.Windows)
           rm "$HOME/pnpm-bin/pnpm.Windows"
         else
           tar -xzf "$HOME/pnpm-bin/pnpm.${{ runner.os }}" -C "$HOME/pnpm-bin"
