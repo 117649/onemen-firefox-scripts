@@ -95,6 +95,7 @@ export async function launchFirefox(
     userDataDir: profileDir,
     headless,
     protocol: 'webDriverBiDi',
+    env: {...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1'},
     // Puppeteer overwrites user.js with its own preferences before launch
     // (createProfile -> syncPreferences), so any prefs the caller needs must
     // be injected through this option — a caller-written user.js would be
