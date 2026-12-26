@@ -24,9 +24,11 @@
  */
 
 import {execSync, spawnSync} from 'node:child_process';
+import {once} from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {finished} from 'node:stream/promises';
 import {resolveInstallerUrl, verifySha256} from './browserResolver.mjs';
 import {discoverFirefoxBinary} from './browsers.mjs';
 
@@ -292,6 +294,7 @@ function abortIn(ms, message) {
  */
 async function downloadAttempt(url, dest, budgetEnd, resumeFrom) {
   const headers = resumeFrom > 0 ? {Range: `bytes=${resumeFrom}-`} : {};
+  const signal = AbortSignal.timeout(Math.max(1, budgetEnd - Date.now()));
   const res = await fetch(url, {
     headers,
     redirect: 'follow',
@@ -300,7 +303,7 @@ async function downloadAttempt(url, dest, budgetEnd, resumeFrom) {
     // earlier via the per-chunk stall race below. The old code had a flat
     // 5-min attempt cap that killed healthy slow downloads — this only bounds
     // the TOTAL budget, so a 0.5 MB/s transfer of 158 MB (~5.5 min) completes.
-    signal: AbortSignal.timeout(Math.max(1, budgetEnd - Date.now())),
+    signal,
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   const resuming = resumeFrom > 0 && res.status === 206;
@@ -313,14 +316,10 @@ async function downloadAttempt(url, dest, budgetEnd, resumeFrom) {
   let written = resuming ? resumeFrom : 0;
   let lastLogAt = Date.now();
   let lastLogBytes = written;
-  if (!res.body) {
-    if (expected === 0) return 0;
-    throw new Error(`empty response body for ${url}`);
-  }
-  const reader = res.body.getReader();
+  const reader = res.body?.getReader();
   try {
-    for (;;) {
-      if (streamErr) throw streamErr;
+    if (!reader && expected) throw new Error(`empty response body for ${url}`);
+    while (reader) {
       const stall = abortIn(
         stallTimeoutMs(),
         `download stalled: no bytes for ${stallTimeoutMs() / 1000}s`
@@ -333,25 +332,9 @@ async function downloadAttempt(url, dest, budgetEnd, resumeFrom) {
       } finally {
         stall.cancel();
       }
+      if (streamErr) throw streamErr;
       written += chunk.length;
-      if (!stream.write(Buffer.from(chunk))) {
-        // Wait for drain — but never hang: if the stream errors while
-        // backpressured (disk full, closed fd) the drain event never fires.
-        // Race the two so the promise always settles; the error path rethrows
-        // through the same catch that flushes and resumes.
-        await new Promise((resolve, reject) => {
-          const onDrain = () => {
-            stream.off('error', onError);
-            resolve();
-          };
-          const onError = err => {
-            stream.off('drain', onDrain);
-            reject(err);
-          };
-          stream.once('drain', onDrain);
-          stream.once('error', onError);
-        });
-      }
+      if (!stream.write(Buffer.from(chunk))) await once(stream, 'drain', {signal});
       // Progress heartbeat — CI logs show the transfer is alive.
       if (written - lastLogBytes >= 10 * 1048576) {
         const rate = Math.round(
@@ -362,13 +345,12 @@ async function downloadAttempt(url, dest, budgetEnd, resumeFrom) {
         lastLogBytes = written;
       }
     }
-    await new Promise((resolve, reject) => stream.end(err => (err ? reject(err) : resolve())));
   } catch (err) {
-    reader.cancel().catch(() => {});
-    // Flush whatever reached the WriteStream before closing, so the partial
-    // file on disk matches `written` and the next attempt can resume from it.
-    await new Promise(resolve => stream.end(resolve)).catch(() => {});
+    reader?.cancel().catch(() => {});
     throw err;
+  } finally {
+    // On Windows the installer cannot start until the file handle closes, after 'finish'.
+    await finished(stream.end(), {cleanup: true, signal});
   }
   if (expected && written !== expected) {
     throw new Error(`download truncated: ${written} of ${expected} bytes`);
@@ -421,7 +403,10 @@ export async function downloadTo(url, dest) {
     } catch (err) {
       // Budget exhausted: no point burning the remaining attempts on
       // instant timeouts — surface the real reason.
-      if (err.name === 'TimeoutError' && Date.now() >= budgetEnd - 1_000) {
+      if (
+        (err.name === 'TimeoutError' || err.cause?.name === 'TimeoutError') &&
+        Date.now() >= budgetEnd - 1_000
+      ) {
         throw new Error(
           `download exceeded its ${Math.round(totalBudgetMs() / 60_000)} min budget: ${err.message}`,
           {cause: err}
@@ -446,11 +431,14 @@ export async function downloadTo(url, dest) {
  * browser-matrix legs are ADVISORY in the E2E gate, so testing an older release
  * beats failing the leg outright (and the gate still surfaces the warning).
  */
-function findCachedInstaller(browser) {
+function findCachedInstaller(browser, failedPath) {
   const dir = downloadDir();
   if (!fs.existsSync(dir)) return null;
   const prefix = `${browser}-setup`;
-  const found = fs.readdirSync(dir).find(f => f.startsWith(prefix) && f.endsWith('.exe'));
+  // A partial or unclosed download is not a cached installer.
+  const found = fs
+    .readdirSync(dir)
+    .find(f => f.startsWith(prefix) && f.endsWith('.exe') && path.join(dir, f) !== failedPath);
   return found ? path.join(dir, found) : null;
 }
 
@@ -460,7 +448,7 @@ async function installInstaller(url, browser, args) {
   try {
     await downloadTo(url, exe);
   } catch (err) {
-    const fallback = findCachedInstaller(browser);
+    const fallback = findCachedInstaller(browser, exe);
     if (fallback) {
       console.log(
         `  ⚠ download failed (${err.message}); reusing previously downloaded ` +
@@ -739,7 +727,7 @@ export async function installBrowser(browser, platform = process.platform) {
     try {
       await downloadTo(resolved.url, exe);
     } catch (err) {
-      const fallback = findCachedInstaller(browser);
+      const fallback = findCachedInstaller(browser, exe);
       if (!fallback) throw err;
       console.log(
         `  ⚠ download failed (${err.message}); reusing previously downloaded ` +
